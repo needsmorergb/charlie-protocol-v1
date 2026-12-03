@@ -583,6 +583,14 @@ NON_FIGURE_EMITTERS = {
         "bookkeeping for a shared treasury and per-transaction receipt data; "
         "no coin-wide figure and no name in invariants.FIGURES"
     ),
+    "indexer.cli:_launch_sync": (
+        "prints how many treasury signatures were scanned and, per payout, "
+        "the lamports and the payout's own signature that the chain shows "
+        "the shared buyback treasury received from one coin's "
+        "distribute_creator_fees. Ledger bookkeeping derived from per-"
+        "transaction receipts, each one openable on Solana; no coin-wide "
+        "figure and no name in invariants.FIGURES"
+    ),
     "indexer.cli:_launch_credit": (
         "prints the creator-fee payout just appended to the treasury ledger -- "
         "lamports and the payout's own signature, both checked on chain by the "

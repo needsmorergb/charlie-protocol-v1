@@ -25,8 +25,23 @@ append-only `state/launch-buybacks.jsonl` ledger records each creator-fee
 payout as a mint credit and each landed buy-and-burn as a mint debit. The
 keeper refuses to spend more than a mint's recorded credit.
 
+Crediting is automatic. `python -m indexer launch-sync` reads the treasury's
+own transactions, finds each pump `distribute_creator_fees` that paid it and
+credits that coin's mint with the lamports the treasury received from that
+instruction. A credit is keyed by (signature, mint), so a rerun, an overlap
+or a crashed run never credits one inflow twice, and any other SOL the
+treasury receives (a donation, a transfer that no distribute made) is credited
+to nobody. `launch-buyback.yml` runs it first, then spends, every hour while
+the repository variable `BURN_LAUNCH_ENABLED` is `true`. The treasury should
+also hold about 0.01 SOL that no mint is credited with, so the last credited
+lamports of a mint can be spent without dipping into the wallet's own rent
+and fee reserve (0.003 SOL, below).
+
 ```bash
-# Record a creator-fee payout after checking its signature on Solana.
+# Read the chain and credit new payouts (--dry-run prints and writes nothing).
+python -m indexer launch-sync --dry-run
+
+# Manual override, same (signature, mint) key: record a payout by hand.
 python -m indexer launch-credit <launch-mint> --sol 0.12 --signature <payout-signature>
 
 # Dry run, then send one buy-and-burn. It uses at most 0.05 SOL and never
@@ -49,6 +64,22 @@ fees anywhere, its deployer included. But nothing in the leg's definition
 says whose SOL it has to be. A holder can run the exact same leg from their
 own wallet, and the indexer already counts what they burn. That is what
 `python -m indexer charlie-buyback` does.
+
+## How much SOL a crank leaves behind (`--sweep`)
+
+`--sweep` spends what the wallet holds less a reserve, so the collection
+wallet burns what has arrived instead of waiting for a round lot. The reserve
+is the transaction's own cost: 5,000 lamports of network fee, 890,880 lamports
+for the wallet's own rent exemption (it is never closed), and 2,039,280
+lamports for the wrapped-SOL account the crank opens, funds and closes in one
+transaction (the rent comes back, but the wallet carries it while the buy
+runs). That is 2,935,160 lamports, rounded up to 0.003 SOL
+(`buyback.STEADY_RESERVE_LAMPORTS`); a priority fee is added on top. It
+applies once the wallet already holds a token account for the mint, which is
+true of the collection wallet and the launch treasury. A wallet that has
+never bought the token also pays for that account and for pump's volume
+accumulator, and keeps the old 0.01 SOL figure for that first crank. The
+smallest burn is 0.001 SOL, so a wallet holding more than 0.004 SOL burns.
 
 ## What it does, per crank
 

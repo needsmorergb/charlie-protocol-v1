@@ -56,7 +56,7 @@ from .observe import observe
 from .pump import read_bonding_curve, read_mint, read_sharing_config
 from .reconcile import DEFAULT_OUTPUT_PATH, reconcile, record as record_reconciliation, render as render_reconciliation
 from .report import render
-from .rpc import DEFAULT_ENDPOINTS, RpcClient, RpcUnavailable
+from .rpc import DEFAULT_ENDPOINTS, RpcClient, RpcError, RpcUnavailable
 from .scan import BACKFILL_PAGES_PER_RUN, derive_initial_supply, scan_burns, scan_inflows_all_endpoints
 from .store import DEFAULT_PATH, Store
 
@@ -862,6 +862,26 @@ def _launch_buyback(args) -> int:
     return 0 if not result.get("error") else 1
 
 
+def _launch_sync(args) -> int:
+    """Credit the shared treasury's creator-fee inflows from the chain, per mint."""
+    from . import launch_buybacks
+    rpc = RpcClient(_endpoints(args.rpc))
+    try:
+        result = launch_buybacks.sync(rpc, path=Path(args.ledger), write=not args.dry_run)
+    except (launch_buybacks.LedgerError, RpcError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    verb = "would credit" if args.dry_run else "credited"
+    print(f"scanned {result['scanned']} treasury signatures; {verb} {len(result['credited'])} payout(s); "
+          f"{len(result['unattributed'])} inflow(s) credited to nobody; "
+          f"{'complete' if result['complete'] else 'INCOMPLETE: ' + str(len(result['unread'])) + ' unread, cursor not moved'}")
+    for row in result["credited"]:
+        print(f"  {verb} {row['lamports']} lamports to {row['mint']} ({row['signature']})")
+    if args.json:
+        print(json.dumps(result, sort_keys=True))
+    return 0 if result["complete"] else 1
+
+
 def _launch_credit(args) -> int:
     from . import buyback, launch_buybacks
     try:
@@ -1140,6 +1160,15 @@ def build_parser() -> argparse.ArgumentParser:
     launch_buyback_cmd.add_argument("--slippage-bps", type=int, default=100)
     launch_buyback_cmd.add_argument("--priority-fee", type=int, default=0)
     launch_buyback_cmd.set_defaults(handler=_launch_buyback)
+
+    launch_sync_cmd = sub.add_parser(
+        "launch-sync", parents=[common],
+        help="credit the shared buyback treasury's creator-fee inflows from the chain, per mint; reads only",
+    )
+    launch_sync_cmd.add_argument("--ledger", default="state/launch-buybacks.jsonl")
+    launch_sync_cmd.add_argument("--dry-run", action="store_true", help="print what would be credited; write nothing")
+    launch_sync_cmd.add_argument("--json", action="store_true", help="also print the result as one JSON object")
+    launch_sync_cmd.set_defaults(handler=_launch_sync)
 
     launch_credit_cmd = sub.add_parser("launch-credit", parents=[common],
                                        help="append a verified creator-fee payout to a launch mint's treasury credit")
