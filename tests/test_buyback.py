@@ -424,7 +424,13 @@ class TestPlan(unittest.TestCase):
 
     def test_an_underfunded_wallet_is_refused_before_anything_is_built(self):
         with self.assertRaises(buyback.BuybackError):
-            buyback.plan_buy_and_burn(self.state(user_lamports=55_000_000), choose=first)
+            buyback.plan_buy_and_burn(self.state(user_lamports=52_999_999), choose=first)
+        # ... and the steady figure is exact: lot + 0.003 SOL is accepted.
+        buyback.plan_buy_and_burn(self.state(user_lamports=53_000_000), choose=first)
+
+    def test_a_wallet_with_no_token_account_needs_the_first_buy_headroom(self):
+        with self.assertRaises(buyback.BuybackError):
+            buyback.plan_buy_and_burn(self.state(user_tokens=None, user_lamports=59_999_999), choose=first)
 
     def test_a_live_mint_authority_is_named(self):
         plan = buyback.plan_buy_and_burn(self.state(mint_authority=_key("minter")), choose=first)
@@ -544,7 +550,7 @@ class TestSweepingAWalletThatFillsItself(unittest.TestCase):
 
     def test_the_lot_is_the_balance_less_the_headroom(self):
         balance = 3 * buyback.LAMPORTS_PER_SOL
-        self.assertEqual(buyback.sweep_lot(balance), balance - buyback.RESERVE_LAMPORTS)
+        self.assertEqual(buyback.sweep_lot(balance), balance - buyback.STEADY_RESERVE_LAMPORTS)
 
     def test_a_priority_fee_comes_out_of_the_lot_too(self):
         balance = 3 * buyback.LAMPORTS_PER_SOL
@@ -554,7 +560,7 @@ class TestSweepingAWalletThatFillsItself(unittest.TestCase):
 
     def test_a_wallet_below_the_headroom_sweeps_to_zero_not_a_negative_lot(self):
         self.assertEqual(buyback.sweep_lot(0), 0)
-        self.assertEqual(buyback.sweep_lot(buyback.RESERVE_LAMPORTS - 1), 0)
+        self.assertEqual(buyback.sweep_lot(buyback.STEADY_RESERVE_LAMPORTS - 1), 0)
 
     def test_a_swept_lot_the_wallet_can_afford_is_accepted_by_the_planner(self):
         """The headroom sweep_lot keeps is exactly the headroom the planner
@@ -564,6 +570,34 @@ class TestSweepingAWalletThatFillsItself(unittest.TestCase):
         state = buyback.observe(FakeRpc(chain(user_lamports=balance)), MINT, USER)
         plan = buyback.plan_buy_and_burn(state, lot_lamports=lot, choose=lambda seq: seq[0])
         self.assertEqual(plan.lot_lamports, lot)
+
+
+class TestTheSteadyReserveIsComputedNotGuessed(unittest.TestCase):
+    """The sweep headroom is 0.003 SOL, not the old 0.01: the fee, the wallet's
+    own rent exemption and the wrapped-SOL account's transient rent, and no
+    more, once the wallet already holds the token account."""
+
+    def test_the_reserve_covers_fee_rent_exemption_and_the_wsol_account(self):
+        floor = (buyback.TX_FEE_LAMPORTS + buyback.SYSTEM_ACCOUNT_RENT_LAMPORTS
+                 + buyback.TOKEN_ACCOUNT_RENT_LAMPORTS)
+        self.assertEqual(floor, 2_935_160)
+        self.assertGreaterEqual(buyback.STEADY_RESERVE_LAMPORTS, floor)
+        self.assertLess(buyback.STEADY_RESERVE_LAMPORTS - floor, 100_000)   # slack, not a second cushion
+
+    def test_a_wallet_with_the_token_account_needs_the_steady_figure_only(self):
+        self.assertEqual(buyback.reserve_for(0), buyback.STEADY_RESERVE_LAMPORTS)
+        self.assertEqual(buyback.reserve_for(5), buyback.STEADY_RESERVE_LAMPORTS)
+
+    def test_a_wallet_with_no_token_account_keeps_the_first_buy_figure(self):
+        self.assertEqual(buyback.reserve_for(None), buyback.RESERVE_LAMPORTS)
+
+    def test_a_wallet_holding_just_over_the_reserve_burns_something(self):
+        """The reason for the change: 0.0041 SOL used to read as 'nothing to
+        burn' (headroom 0.01). Now the sweep leaves a lot above the minimum."""
+        balance = 4_100_000
+        lot = buyback.sweep_lot(balance)
+        self.assertEqual(lot, 1_100_000)
+        self.assertGreaterEqual(lot, buyback.MIN_LOT_LAMPORTS)
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ from .buyback import (
     FEE_PROGRAM,
     LAMPORTS_PER_SOL,
     MIN_LOT_LAMPORTS,
-    RESERVE_LAMPORTS,
+    reserve_for,
     WSOL_MINT,
     BuybackError,
     FeeConfig,
@@ -388,7 +388,7 @@ def plan_buy_and_burn(state: CurveState, *, lot_lamports: int = DEFAULT_LOT_LAMP
         raise BuybackError(f"a lot below {MIN_LOT_LAMPORTS / LAMPORTS_PER_SOL} SOL is fee noise; refusing")
     if also_burn < 0:
         raise BuybackError("also_burn cannot be negative")
-    needed = lot_lamports + RESERVE_LAMPORTS + priority_micro_lamports * compute_units // 1_000_000
+    needed = lot_lamports + reserve_for(state.user_base_balance) + priority_micro_lamports * compute_units // 1_000_000
     if state.user_lamports < needed:
         raise BuybackError(
             f"{state.user} holds {state.user_lamports / LAMPORTS_PER_SOL:.4f} SOL; this crank needs at least "

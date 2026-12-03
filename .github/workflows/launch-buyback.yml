@@ -8,6 +8,23 @@
 # each read a balance the other was about to spend. Deleted, and what is
 # left here is the half that had no keeper anywhere.
 #
+# AUTOMATIC CREDITING. Nothing is typed in. The first step, `launch-sync`,
+# walks the treasury's own transactions, finds each pump
+# `distribute_creator_fees` that paid it and credits that coin's mint with the
+# lamports the treasury received from it. A credit is keyed by (signature,
+# mint), so a rerun, an overlap with a manual dispatch or a crashed run cannot
+# credit one inflow twice; the saved cursor only saves re-reading history.
+# Inflows do not depend on when distribute ran, so this needs no ordering
+# against `distribute.yml` (deploy repository, every 5-6 h): whatever it paid
+# since the last run is read off the chain here. This file stays in this
+# repository because the ledger is published here, the treasury key is a
+# secret here and the job already commits here; no key or secret reaches
+# the ledger, only chain data a reader can open.
+#
+# GATE. Everything runs only while the repository variable
+# BURN_LAUNCH_ENABLED is 'true'. A manual dispatch may still simulate
+# (dry_run) with the variable off; it cannot sign.
+#
 # WHAT IS AND IS NOT TRUSTED. The buy and the SPL burn are instructions in
 # the same transaction, simulated before signing, so a keeper cannot buy
 # without burning. What a keeper can do is not call, or call with a worse
@@ -48,7 +65,7 @@ jobs:
   launch:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    if: github.event_name == 'workflow_dispatch' || vars.BURN_LAUNCH_ENABLED == 'true'
+    if: vars.BURN_LAUNCH_ENABLED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     steps:
       - uses: actions/checkout@v4
 
@@ -56,6 +73,14 @@ jobs:
         with:
           python-version: "3.11"
       # No install step. Standard library only, on purpose.
+
+      # Credit what the treasury has received since the last complete scan,
+      # per mint, from the chain. Reads only; no key. Idempotent.
+      - name: Credit creator-fee payouts from the chain
+        env:
+          CROWD_API_KEY: ${{ secrets.CROWD_API_KEY }}
+          DRY: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python -m indexer launch-sync $DRY
 
       # Which mints have credit worth spending. A missing ledger is the
       # normal state before the first launch credits the treasury, not an
@@ -136,10 +161,10 @@ jobs:
           fi
           git add state/launch-buybacks.jsonl
           if git diff --cached --quiet; then
-            echo "no new burn rows"
+            echo "no new ledger rows"
             exit 0
           fi
-          git commit -m "burn: record launch-treasury buy-and-burns"
+          git commit -m "burn: record launch-treasury credits and buy-and-burns"
           for attempt in 1 2 3; do
             git pull --rebase --autostash origin "$GITHUB_REF_NAME" && git push && exit 0
             sleep $((attempt * 5))

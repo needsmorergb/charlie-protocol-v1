@@ -102,10 +102,35 @@ DEFAULT_COMPUTE_UNITS = 250_000
 # Below this a lot is fee noise; the runtime would accept it but the
 # figures it produced would be meaningless.
 MIN_LOT_LAMPORTS = 1_000_000
-# What the wallet must hold beyond the lot: transaction fee, the two
-# associated token accounts' rent while they exist, the volume accumulator
-# pump creates on a first buy, priority fee headroom.
+# What the wallet must hold beyond the lot, worked out from the transaction.
+# Every figure is a runtime constant, not a guess:
+#   * 5,000        the network fee, one signature (priority fee is added on
+#                  top, per crank, from --priority-fee);
+#   * 890,880      the wallet's own rent exemption (a system account with no
+#                  data). The crank never closes it, so it must survive;
+#   * 2,039,280    the wrapped-SOL account's rent. The crank creates it,
+#                  funds it with the lot and closes it in the same
+#                  transaction, so the rent comes back, but the wallet has to
+#                  carry it while the buy runs.
+# 5,000 + 890,880 + 2,039,280 = 2,935,160; rounded up to 3,000,000 (0.003
+# SOL), which leaves 64,840 lamports of slack (about thirteen base fees).
+TX_FEE_LAMPORTS = 5_000
+SYSTEM_ACCOUNT_RENT_LAMPORTS = 890_880
+TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280
+STEADY_RESERVE_LAMPORTS = 3_000_000
+# The same crank the FIRST time a wallet buys a token also creates its token
+# account (another 2,039,280, which stays) and pump creates the wallet's
+# volume accumulator on a first buy. That is the old, generous figure, and it
+# still applies there: it is used while the wallet holds no token account for
+# the mint, which is also how a wallet that has never traded on pump looks.
 RESERVE_LAMPORTS = 10_000_000
+
+
+def reserve_for(user_base_balance: int | None) -> int:
+    """The headroom a crank needs: the steady figure once the wallet already
+    holds a token account for the mint (so the account and the accumulator
+    exist and need no rent), the generous first-buy figure before that."""
+    return STEADY_RESERVE_LAMPORTS if user_base_balance is not None else RESERVE_LAMPORTS
 
 # SPL Token instruction indexes (identical for Token and Token-2022).
 _TOKEN_IX_BURN = 8
@@ -661,10 +686,16 @@ def sweep_lot(balance_lamports: int, *, priority_micro_lamports: int = 0,
     "burn a lot when I have one" into "burn what has arrived", which is what
     makes the leg consistent as coins are added rather than lumpy.
 
+    The headroom is `STEADY_RESERVE_LAMPORTS`: it assumes the wallet has
+    bought this token before, which is the sweep's case (the collection wallet
+    and the launch treasury both already hold the token account). On a wallet
+    that has not, `plan_buy_and_burn` asks for the larger first-buy figure and
+    refuses with a message; nothing is sent.
+
     Answers 0 rather than a negative number; the caller compares against
     `MIN_LOT_LAMPORTS` and says why it is standing down.
     """
-    headroom = RESERVE_LAMPORTS + priority_micro_lamports * compute_units // 1_000_000
+    headroom = STEADY_RESERVE_LAMPORTS + priority_micro_lamports * compute_units // 1_000_000
     return max(0, balance_lamports - headroom)
 
 
@@ -679,7 +710,7 @@ def plan_buy_and_burn(state: State, *, lot_lamports: int = DEFAULT_LOT_LAMPORTS,
         raise BuybackError(f"a lot below {MIN_LOT_LAMPORTS / LAMPORTS_PER_SOL} SOL is fee noise; refusing")
     if also_burn < 0:
         raise BuybackError("also_burn cannot be negative")
-    needed = lot_lamports + RESERVE_LAMPORTS + priority_micro_lamports * compute_units // 1_000_000
+    needed = lot_lamports + reserve_for(state.user_base_balance) + priority_micro_lamports * compute_units // 1_000_000
     if state.user_lamports < needed:
         raise BuybackError(
             f"{state.user} holds {state.user_lamports / LAMPORTS_PER_SOL:.4f} SOL; this crank needs at least "
