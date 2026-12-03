@@ -21,7 +21,7 @@
       "maxDuration": 20
     },
     "api/claim.py": {
-      "includeFiles": "{indexer/**,web/**}",
+      "includeFiles": "{indexer/**}",
       "maxDuration": 20
     },
     "api/coins.py": {
