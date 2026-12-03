@@ -581,7 +581,7 @@ _BODY = r"""
         <p class="blueprint-flow-desc">The protocol receives 0.25% of each transaction. Only the incinerator row destroys SOL. That row is fixed: you choose its share, 1% of the rest or more, and other destinations receive theirs.</p></div>
       <div class="blueprint-flow-item" data-reveal><span class="blueprint-flow-num">04</span>
         <div class="blueprint-flow-title">Bring the coin’s details</div>
-        <p class="blueprint-flow-desc">Name up to 32 bytes, ticker up to 10, image up to 4 MB. Details are pinned through pump’s metadata service. Check them before creation.</p></div>
+        <p class="blueprint-flow-desc">Name up to 32 bytes, ticker up to 10, image up to 4 MB. Details are pinned to IPFS. Check them before creation.</p></div>
       <div class="blueprint-flow-item" data-reveal><span class="blueprint-flow-num">05</span>
         <div class="blueprint-flow-title">Expect two approvals</div>
         <p class="blueprint-flow-desc">First the coin, then the permanent split. Each transaction is simulated before its signature. The page waits for the coin to confirm before it can simulate the split.</p></div>
@@ -595,7 +595,7 @@ _BODY = r"""
 
   <section class="cyber-card cyber-card--chamfer launch-card" id="detailsBox" data-edit aria-labelledby="detailsTitle">
     <div class="eyebrow">STEP 1 // DETAILS</div><h2 id="detailsTitle">Describe the coin</h2>
-    <p>Upload the image and details to pump’s metadata service. Uploading creates no coin and asks for no wallet signature.</p>
+    <p>Upload the image and details to IPFS. Uploading creates no coin and asks for no wallet signature.</p>
     <div class="field"><label for="name">Name (up to 32 bytes)</label><input id="name" type="text" maxlength="32" autocomplete="off"></div>
     <div class="field"><label for="symbol">Ticker (up to 10 bytes, no spaces)</label><input id="symbol" type="text" maxlength="10" autocomplete="off" spellcheck="false"></div>
     <div class="field"><label for="description">Description</label><textarea id="description" maxlength="1000"></textarea></div>

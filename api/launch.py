@@ -48,6 +48,13 @@ BASE58 = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 # fields, answering `{"metadata": {...}, "metadataUri": "https://ipfs.io/ipfs/..."}`.
 # Measured 2026-09-14 with an 8x8 PNG: HTTP 200 and a resolvable URI.
 PUMP_IPFS = "https://pump.fun/api/ipfs"
+# Since 2026-12-02 pump's endpoint answers HTTP 400 "Invalid Server Action
+# request." to every request, so the door pins through Pinata when the host
+# holds a key: PINATA_JWT (a Pinata API JWT, never committed or printed).
+# PINATA_GATEWAY optionally names a dedicated gateway host; the default is
+# ipfs.io, the same gateway pump's own URIs used.
+PINATA_FILE = "https://api.pinata.cloud/pinning/pinFileToIPFS"
+PINATA_JSON = "https://api.pinata.cloud/pinning/pinJSONToIPFS"
 MAX_IMAGE_BYTES = 4_000_000
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 
@@ -138,7 +145,12 @@ def build_multipart(fields: dict[str, str], files: dict[str, tuple[str, str, byt
 
 
 def pin_metadata(fields: dict[str, str], image: tuple[str, str, bytes], *, opener=None) -> dict:
-    """Relay to pump's IPFS endpoint. Returns its JSON. `opener` is for tests."""
+    """Pin the image and the metadata JSON. Returns `{"metadata", "metadataUri"}`,
+    the shape pump's endpoint answered in. Pinata when PINATA_JWT is set, else
+    pump's endpoint. `opener` is for tests."""
+    jwt = (os.environ.get("PINATA_JWT") or "").strip()
+    if jwt:
+        return pin_pinata(fields, image, jwt, opener=opener)
     body, ctype = build_multipart(fields, {"file": image})
     request = urllib.request.Request(PUMP_IPFS, body, {
         "Content-Type": ctype,
@@ -148,6 +160,50 @@ def pin_metadata(fields: dict[str, str], image: tuple[str, str, bytes], *, opene
     open_ = opener or urllib.request.urlopen
     with open_(request, timeout=45) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _gateway(cid: str) -> str:
+    host = (os.environ.get("PINATA_GATEWAY") or "ipfs.io").strip().strip("/")
+    host = host.removeprefix("https://").removeprefix("http://")
+    return f"https://{host}/ipfs/{cid}"
+
+
+def _pinata_cid(request: urllib.request.Request, open_) -> str:
+    with open_(request, timeout=45) as response:
+        cid = json.loads(response.read().decode("utf-8")).get("IpfsHash") or ""
+    if not cid or not all(c.isalnum() for c in cid):
+        raise ValueError("Pinata answered without a content id")
+    return cid
+
+
+def pin_pinata(fields: dict[str, str], image: tuple[str, str, bytes], jwt: str, *, opener=None) -> dict:
+    """Pin the image, then metadata JSON in pump's shape pointing at it."""
+    open_ = opener or urllib.request.urlopen
+    auth = {"Authorization": f"Bearer {jwt}", "Accept": "application/json"}
+    filename, ctype, data = image
+    body, multipart = build_multipart(
+        {"pinataMetadata": json.dumps({"name": f"launch-image-{fields.get('symbol', '')}"[:100]})},
+        {"file": (filename or "image", ctype, data)})
+    image_cid = _pinata_cid(urllib.request.Request(
+        PINATA_FILE, body, {**auth, "Content-Type": multipart}, method="POST"), open_)
+    metadata = {
+        "name": fields.get("name", ""),
+        "symbol": fields.get("symbol", ""),
+        "description": fields.get("description", ""),
+        "image": _gateway(image_cid),
+        "showName": True,
+        "createdOn": "https://pump.fun",
+    }
+    for key in ("twitter", "telegram", "website"):
+        if fields.get(key):
+            metadata[key] = fields[key]
+    payload = json.dumps({
+        "pinataContent": metadata,
+        "pinataMetadata": {"name": f"launch-metadata-{metadata['symbol']}"[:100]},
+    }).encode("utf-8")
+    meta_cid = _pinata_cid(urllib.request.Request(
+        PINATA_JSON, payload, {**auth, "Content-Type": "application/json"}, method="POST"), open_)
+    return {"metadata": metadata, "metadataUri": _gateway(meta_cid)}
 
 
 # -- the handler ----------------------------------------------------------------------
@@ -214,12 +270,12 @@ class handler(BaseHTTPRequestHandler):
             try:
                 pinned = pin_metadata(forward, (filename or "image", ctype, data))
             except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-                return self._fail(f"pump's metadata service did not answer ({exc}). Nothing was created; try again.", status=502)
+                return self._fail(f"The metadata service did not answer ({exc}). Nothing was created; try again.", status=502)
             uri = (pinned or {}).get("metadataUri") or ""
             try:
                 launch.validate_metadata(name, symbol, uri)
             except launch.LaunchError:
-                return self._fail("pump's metadata service answered without a usable URI. Nothing was created; try again.", status=502)
+                return self._fail("The metadata service answered without a usable URI. Nothing was created; try again.", status=502)
             return self._send(200, {"metadataUri": uri, "metadata": pinned.get("metadata")})
         except launch.LaunchError as exc:
             return self._fail(str(exc))
