@@ -351,7 +351,7 @@ class handler(BaseHTTPRequestHandler):
         })
 
     def _status(self, signature: str, mint: str):
-        if not signature or any(c not in BASE58 for c in signature) or len(signature) > 90:
+        if not _is_signature(signature):
             return self._fail("That is not a transaction signature.")
         mint_address = _address(mint)
         rpc = _rpc()
@@ -394,6 +394,28 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+def _is_signature(value: str) -> bool:
+    """A transaction signature is 64 bytes of base58. Checked before any RPC
+    call so a malformed one never reaches (or echoes) the node's own error."""
+    if not value or len(value) > 90 or any(c not in BASE58 for c in value):
+        return False
+    try:
+        return len(decode(value)) == 64
+    except ValueError:
+        return False
+
+
+def _is_no_funds(err) -> bool:
+    """A simulation error that means the signer cannot pay: the fee payer
+    account does not exist (a wallet that never held SOL), cannot cover the
+    fee, or would drop under the rent floor."""
+    if isinstance(err, str):
+        return err in ("AccountNotFound", "InsufficientFundsForFee", "InsufficientFundsForRent")
+    if isinstance(err, dict):
+        return "InsufficientFundsForRent" in err or "InsufficientFundsForFee" in err
+    return False
+
+
 def _explain(value) -> str:
     """pump's refusal of a `create`, in words a dev can act on. Each branch
     names something seen in a real simulation while this was built."""
@@ -405,6 +427,9 @@ def _explain(value) -> str:
         return "That mint address is already taken, which should never happen twice. Try again."
     if "NameTooLong" in logs or "SymbolTooLong" in logs or "UriTooLong" in logs:
         return "pump's metadata refused a field as too long. Shorten the name or ticker."
+    if _is_no_funds(value.get("err")):
+        return ("This wallet does not hold enough SOL to create this coin (rent + network "
+                "fee + any dev buy). Top it up and dry-run again. Nothing was sent.")
     if "Program 11111111111111111111111111111111 failed: custom program error: 0x1" in logs:
         sol = (CREATE_RENT_LAMPORTS + CONFIG_RENT_LAMPORTS) / 1e9
         return (f"The connected wallet holds too little SOL. Creating the coin and its "
