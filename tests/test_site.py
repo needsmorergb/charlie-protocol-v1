@@ -1516,7 +1516,7 @@ class TestCoinCorrectCopy(unittest.TestCase):
         log_section = rendered[start:rendered.index("</section>", start)]
         self.assertNotIn("has never run", log_section)
         self.assertNotIn("No cranks yet", log_section)
-        self.assertIn("runs every hour", log_section)
+        self.assertIn("requests payouts a few times a day", log_section)
         if site._enrolled(obs):
             self.assertIn("this one included", log_section)
             self.assertIn(f"https://solscan.io/account/{obs.config.address}", log_section)

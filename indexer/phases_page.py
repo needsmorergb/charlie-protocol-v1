@@ -157,7 +157,7 @@ _PHASES = (
         "record, /verify taking a pasted address with no wallet and no signup, "
         "and the index. Then the parts that make it run for someone else: "
         "enrollment front to back in one signature, the BURN leg on both "
-        "venues, and a crank paying every enrolled coin hourly through pump's "
+        "venues, and a crank paying every enrolled coin through pump's "
         "own permissionless instruction. Built deliberately ahead of the "
         "deploy gate rather than behind it.",
         "criterion": "Every check that needs recorded evidence stops reading "
