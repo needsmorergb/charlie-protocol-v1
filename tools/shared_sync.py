@@ -117,7 +117,6 @@ SHARED = (
     "indexer/sitebuy.py",
     "indexer/splitter_page.py",
     "indexer/store.py",
-    "indexer/xapi.py",
     "vercel.json",
     "web/assets/charlie-found.gif",
     "web/assets/charlie-scanning.gif",

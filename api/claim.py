@@ -1,303 +1,172 @@
-"""Sign a requester in with X and queue their claim. Never pays anything.
+"""Collect fees: read a coin's payout state, and build the transaction that pays it.
 
-The claim page's server half, routed at `/api/claim`:
+The "Collect fees" page's server half, routed at `/api/claim`. pump holds a
+coin's creator fees in a vault until somebody calls its permissionless
+`distribute_creator_fees`, which pays every row of the coin's split directly.
+This door lets a dev see what the vault holds and trigger that call.
 
-* `GET ?step=login`: redirect to X's authorize page (OAuth 2.0, PKCE S256),
-  with the state and verifier in a signed ten-minute cookie `cx_oauth`.
-* `GET ?step=callback&code&state`: check the cookie and state, trade the code
-  for a token, ask X who signed in, and set a signed one-hour cookie
-  `cx_session` with their numeric X id and handle. The X token is used once
-  here and never stored.
-* `GET ?step=me`: what the store says this requester may claim, and the state
-  of their latest claim.
-* `POST {"wallet": base58}`: queue a claim to that wallet. The bot pays it
-  from the treasury later, by X id, after its own checks. At most one queued
-  claim per requester every ten minutes.
-* `GET ?step=logout`: forget the session.
+* `GET ?mint=`: status JSON. The split's rows (as shares of the remainder, the
+  protocol row by its fixed label), the creator vault, pump's per-coin minimum
+  and whether the vault clears it.
+* `GET ?mint=&wallet=`: the same, plus an unsigned `distribute` transaction
+  with `wallet` as fee payer and nothing else, simulated before it is
+  returned. The wallet signs; the page sends through `/api/launch?send=1`.
 
-Nothing here holds a key or sends a transaction. The logic lives in plain
-functions returning a `Response`, so the tests drive it without a socket.
+Anyone can trigger the payout and the SOL goes to the split's rows, never to
+the caller. Nothing here holds a key, signs or sends. The logic lives in plain
+functions returning `(status, body)`, so the tests drive it without a socket.
 """
 
 from __future__ import annotations
 
-import hmac
+import base64
 import json
 import os
 import sys
-import time
 import traceback
-from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from indexer import claim_session, legs, xapi  # noqa: E402
+from indexer import distribute, legs, pump  # noqa: E402
 from indexer.base58 import decode, encode  # noqa: E402
-from indexer.kv import KV, KVError  # noqa: E402
+from indexer.message import MessageError, unsigned_transaction  # noqa: E402
+from indexer.rpc import RpcClient, RpcError  # noqa: E402
 
-DEFAULT_SITE = "https://charlieprotocol.fun"
-QUEUE_KEY = "claim:queue"
-QUEUED_SECONDS = 600
-MAX_BODY = 4_000
 BASE58 = set("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
-NOT_OPEN = "claims are not open yet"
+LAMPORTS = 1_000_000_000
+
+# The row kinds the page labels. The protocol row carries no address on
+# purpose: the page says "protocol" and never shows the collection wallet.
+PROTOCOL, INCINERATOR, BUYBACK, WALLET = "protocol", "incinerator", "buyback", "wallet"
 
 
-def credit_key(xid: str) -> str:
-    return f"claim:credit:{xid}"
-
-
-def status_key(xid: str) -> str:
-    return f"claim:status:{xid}"
-
-
-@dataclass(frozen=True)
-class Config:
-    client_id: str
-    client_secret: str
-    secret: str
-    kv_url: str
-    kv_token: str
-    site: str
-
-    @property
-    def redirect_uri(self) -> str:
-        return f"{self.site}/api/claim?step=callback"
-
-
-def config(env=None) -> Config | None:
-    """The configuration from the environment, or None when any part is missing."""
-    env = os.environ if env is None else env
-    values = {name: (env.get(name) or "").strip() for name in (
-        "X_CLIENT_ID", "X_CLIENT_SECRET", "CHARLIE_SESSION_SECRET",
-        "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN")}
-    if not all(values.values()):
+def _address(value: str) -> str | None:
+    if not value or len(value) < 32 or len(value) > 44 or any(c not in BASE58 for c in value):
         return None
-    site = ((env.get("CHARLIE_SITE") or "").strip() or DEFAULT_SITE).rstrip("/")
-    return Config(values["X_CLIENT_ID"], values["X_CLIENT_SECRET"], values["CHARLIE_SESSION_SECRET"],
-                  values["UPSTASH_REDIS_REST_URL"], values["UPSTASH_REDIS_REST_TOKEN"], site)
-
-
-@dataclass
-class Response:
-    status: int
-    body: dict | None = None
-    location: str | None = None
-    cookies: list[str] = field(default_factory=list)
-
-
-def _json(status: int, body: dict) -> Response:
-    return Response(status, body)
-
-
-def _redirect(location: str, *cookies: str) -> Response:
-    return Response(302, None, location, list(cookies))
-
-
-# -- wallets ------------------------------------------------------------------------
-
-
-def refused_wallets() -> set[str]:
-    """Charlie's own wallets and the incinerator: never a claim's destination."""
-    names = (legs.CHARLIE_PAYOUT_TREASURY, legs.CHARLIE_OPS_DESTINATION, legs.CHARLIE_LAUNCH_WALLET,
-             legs.TOLL_DESTINATION, legs.SOL_BURN_INCINERATOR, legs.LAUNCH_BUYBACK_DESTINATION,
-             "11111111111111111111111111111111")
-    return {name for name in names if name}
-
-
-def check_wallet(value) -> str | None:
-    """None when `value` is a wallet a claim may be paid to, else why not."""
-    if not isinstance(value, str) or not value.strip():
-        return "Enter the wallet address to pay."
-    value = value.strip()
-    if len(value) < 32 or len(value) > 44 or any(c not in BASE58 for c in value):
-        return "That is not a Solana wallet address."
     try:
         raw = decode(value)
-    except ValueError:
-        return "That is not a Solana wallet address."
-    if len(raw) != 32 or encode(raw) != value:
-        return "That is not a Solana wallet address."
-    if value in refused_wallets():
-        return "That address belongs to Charlie. Enter your own wallet."
-    return None
-
-
-# -- the steps ----------------------------------------------------------------------
-
-
-def session(cfg: Config, cookies: dict, *, now: float) -> dict | None:
-    payload = claim_session.verify(cookies.get(claim_session.SESSION_COOKIE), cfg.secret, now=now)
-    if not payload or not payload.get("xid") or not payload.get("handle"):
+    except Exception:  # noqa: BLE001
         return None
-    return payload
+    return value if len(raw) == 32 and encode(raw) == value else None
 
 
-def login(cfg: Config, *, now: float, random=os.urandom) -> Response:
-    verifier, challenge = xapi.pkce_pair(random)
-    state = random(16).hex()
-    cookie = claim_session.sign({"state": state, "verifier": verifier, "exp": int(now) + claim_session.OAUTH_SECONDS},
-                                cfg.secret)
-    return _redirect(xapi.authorize_url(cfg.client_id, cfg.redirect_uri, state, challenge),
-                     claim_session.set_cookie(claim_session.OAUTH_COOKIE, cookie,
-                                              max_age=claim_session.OAUTH_SECONDS))
+def _rpc():
+    configured = os.environ.get("CHARLIE_RPC_URLS", "").strip()
+    urls = [u.strip() for u in configured.split(",") if u.strip()]
+    return RpcClient(urls) if urls else RpcClient()
 
 
-def callback(cfg: Config, query: dict, cookies: dict, *, now: float, opener=None) -> Response:
-    """Finish the sign-in. Any failure lands back on the page with `?error=`."""
-    clear = claim_session.clear_cookie(claim_session.OAUTH_COOKIE)
-    if query.get("error"):
-        return _redirect("/claim?error=denied", clear)
-    pending = claim_session.verify(cookies.get(claim_session.OAUTH_COOKIE), cfg.secret, now=now)
-    code, state = query.get("code") or "", query.get("state") or ""
-    if not pending or not code or not state or not isinstance(pending.get("state"), str):
-        return _redirect("/claim?error=expired", clear)
-    if not hmac.compare_digest(pending["state"].encode(), state.encode()):
-        return _redirect("/claim?error=expired", clear)
+def rows_of(built: distribute.Plan, shareholders) -> list[dict]:
+    """The split as the page shows it. Non-protocol rows are a share of what
+    is left after the protocol's row; the protocol row says its fixed rate in
+    words. Basis points are never returned."""
+    total = sum(bps for _address_, bps in shareholders)
+    toll = built.toll_bps
+    rest = total - toll
+    out = []
+    for address, bps in shareholders:
+        if legs.TOLL_DESTINATION and address == legs.TOLL_DESTINATION:
+            out.append({"kind": PROTOCOL, "label": "Protocol", "fixed": "0.25% of each transaction"})
+            continue
+        kind = (INCINERATOR if address == legs.SOL_BURN_INCINERATOR
+                else BUYBACK if address == legs.LAUNCH_BUYBACK_DESTINATION else WALLET)
+        label = {INCINERATOR: "Incinerator (burns SOL)", BUYBACK: "Buyback treasury"}.get(kind, "Wallet")
+        row = {"kind": kind, "label": label,
+               "percent_of_rest": round(bps * 100 / rest, 2) if rest > 0 else None}
+        if kind == WALLET:
+            row["address"] = address
+        out.append(row)
+    return out
+
+
+def status_of(rpc, mint: str, wallet: str | None = None) -> tuple[int, dict]:
+    """Read the coin. With `wallet`, also build and simulate the payout."""
+    payer = wallet or distribute.STAND_IN_PAYER
     try:
-        token = xapi.exchange_code(code, pending.get("verifier") or "", client_id=cfg.client_id,
-                                   client_secret=cfg.client_secret, redirect_uri=cfg.redirect_uri,
-                                   opener=opener)
-        who = xapi.me(token, opener=opener)
-    except xapi.XError:
-        return _redirect("/claim?error=x", clear)
-    value = claim_session.sign({"xid": who["id"], "handle": who["username"],
-                                "exp": int(now) + claim_session.SESSION_SECONDS}, cfg.secret)
-    return _redirect("/claim", clear, claim_session.set_cookie(
-        claim_session.SESSION_COOKIE, value, max_age=claim_session.SESSION_SECONDS))
+        built = distribute.plan(rpc, mint, payer)
+    except distribute.DistributeError as exc:
+        return 404, {"error": str(exc)}
+    except pump.DecodeError as exc:
+        return 404, {"error": f"This is not a pump coin Charlie can read: {exc}"}
+    holders = built.shareholders
+    # `plan` keeps only the addresses; the row weights come from the config.
+    config = pump.read_sharing_config(rpc, pump.read_bonding_curve(rpc, mint))
+    payable = built.payable_lamports
+    minimum = distribute.read_minimum(rpc, built, payer)
+    required = legs.required_bps(mint)
+    body = {
+        "mint": mint,
+        "enrolled": built.toll_bps >= required,
+        "rows": rows_of(built, config.shareholders),
+        "graduated": built.graduated,
+        "vault_lamports": built.vault_lamports,
+        "amm_lamports": built.amm_lamports,
+        "payable_lamports": payable,
+        "vault_sol": payable / LAMPORTS,
+        "minimum_lamports": minimum,
+        "minimum_sol": None if minimum is None else minimum / LAMPORTS,
+        "shareholders": len(holders),
+    }
+    reason = None
+    if minimum is not None and payable < minimum:
+        reason = "waiting"
+    elif wallet or minimum is None:
+        # Ask pump itself when it has not told us its minimum, and always
+        # before a transaction goes out for a wallet to sign.
+        value = distribute.simulate(rpc, built.message)
+        if value.get("err") is not None:
+            body.update(ready=False, reason="refused", error=distribute.explain(value))
+            return (400 if wallet else 200), body
+        declined = distribute.declined(value)
+        if declined is not None:
+            body["minimum_lamports"] = declined
+            body["minimum_sol"] = declined / LAMPORTS
+            reason = "waiting"
+        elif wallet:
+            body.update(
+                simulated=True, units=value.get("unitsConsumed"),
+                transaction=base64.b64encode(unsigned_transaction(built.message)).decode(),
+                signable=encode(unsigned_transaction(built.message)),
+            )
+    body["ready"] = reason is None
+    if reason:
+        body["reason"] = reason
+        if wallet:
+            body["error"] = "Not ready: the vault is below pump's minimum for this coin. Nothing was built."
+            return 409, body
+    return 200, body
 
 
-def me_view(cfg: Config, kv: KV, cookies: dict, *, now: float) -> Response:
-    who = session(cfg, cookies, now=now)
-    if who is None:
-        return _json(200, {"signed_in": False})
-    credit = kv.get_json(credit_key(who["xid"]))
-    credit = credit if isinstance(credit, dict) else {}
-    status = kv.get_json(status_key(who["xid"]))
-    return _json(200, {
-        "signed_in": True,
-        "handle": who["handle"],
-        "claimable": int(credit.get("claimable") or 0),
-        "burns_at": credit.get("burns_at"),
-        "wallet": credit.get("wallet"),
-        "wallet_pending": credit.get("wallet_pending"),
-        "wallet_ready_at": credit.get("wallet_ready_at"),
-        "status": status if isinstance(status, dict) else None,
-    })
-
-
-def submit(cfg: Config, kv: KV, cookies: dict, body: bytes, *, now: float,
-           content_type: str = "application/json", origin: str | None = None) -> Response:
-    who = session(cfg, cookies, now=now)
-    if who is None:
-        return _json(401, {"error": "Sign in with X first."})
-    # A JSON body from this site only: a cross-site form cannot send one.
-    if "application/json" not in (content_type or "").lower():
-        return _json(415, {"error": "Send the claim as JSON."})
-    if origin and origin.rstrip("/") != cfg.site:
-        return _json(403, {"error": "Claims are made from the claim page."})
+def respond(query: dict, rpc=None) -> tuple[int, dict]:
+    one = lambda k: (query.get(k) or [""])[0].strip()  # noqa: E731
+    mint = _address(one("mint"))
+    if mint is None:
+        return 400, {"error": "Enter a coin's mint address."}
+    wallet = None
+    if one("wallet"):
+        wallet = _address(one("wallet"))
+        if wallet is None:
+            return 400, {"error": "That is not a valid wallet address."}
     try:
-        request = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return _json(400, {"error": "That is not a claim."})
-    if not isinstance(request, dict):
-        return _json(400, {"error": "That is not a claim."})
-    problem = check_wallet(request.get("wallet"))
-    if problem:
-        return _json(400, {"error": problem})
-    wallet = request["wallet"].strip()
-    xid = who["xid"]
-    status = kv.get_json(status_key(xid))
-    if (isinstance(status, dict) and status.get("state") == "queued"
-            and now - float(status.get("at") or 0) < QUEUED_SECONDS):
-        return _json(429, {"error": "Your last claim is still in the queue. Check back in a few minutes."})
-    credit = kv.get_json(credit_key(xid))
-    claimable = int((credit or {}).get("claimable") or 0) if isinstance(credit, dict) else 0
-    if claimable <= 0:
-        return _json(400, {"error": "There is nothing to claim for this account yet."})
-    at = int(now)
-    # Status first, then the queue item: the bot writes its own status only
-    # after popping the item, so it can never be overwritten by "queued".
-    kv.set_json(status_key(xid), {"state": "queued", "lamports": claimable, "signature": None,
-                                  "reason": None, "at": at})
-    try:
-        kv.push(QUEUE_KEY, claim_session.sign_claim(xid, who["handle"], wallet, at, cfg.secret))
-    except Exception:
-        kv.set_json(status_key(xid), {"state": "refused", "lamports": 0, "signature": None,
-                                      "reason": "the claim could not be queued; try again", "at": at})
-        raise
-    return _json(200, {"queued": True})
-
-
-def logout() -> Response:
-    return _redirect("/claim", claim_session.clear_cookie(claim_session.SESSION_COOKIE),
-                     claim_session.clear_cookie(claim_session.OAUTH_COOKIE))
-
-
-def route(method: str, path: str, headers: dict, body: bytes = b"", *, env=None, kv: KV | None = None,
-          opener=None, now: float | None = None, random=os.urandom) -> Response:
-    """One request in, one `Response` out. `kv`, `opener`, `now` and `random` are for tests."""
-    cfg = config(env)
-    if cfg is None:
-        return _json(503, {"error": NOT_OPEN})
-    now = time.time() if now is None else now
-    query = {k: (v or [""])[0].strip() for k, v in parse_qs(urlparse(path).query).items()}
-    cookies = claim_session.read_cookies(headers.get("Cookie") or headers.get("cookie"))
-    store = kv or KV(cfg.kv_url, cfg.kv_token)
-    try:
-        if method == "POST":
-            return submit(cfg, store, cookies, body, now=now,
-                          content_type=headers.get("Content-Type") or headers.get("content-type") or "",
-                          origin=headers.get("Origin") or headers.get("origin"))
-        step = query.get("step", "")
-        if step == "login":
-            return login(cfg, now=now, random=random)
-        if step == "callback":
-            return callback(cfg, query, cookies, now=now, opener=opener)
-        if step == "me":
-            return me_view(cfg, store, cookies, now=now)
-        if step == "logout":
-            return logout()
-        return _json(400, {"error": "Unknown step."})
-    except KVError:
-        return _json(502, {"error": "The claim store did not answer. Try again in a minute."})
-
-
-# -- the handler ----------------------------------------------------------------------
+        return status_of(rpc or _rpc(), mint, wallet)
+    except MessageError as exc:
+        return 400, {"error": f"This payout does not fit a transaction: {exc}"}
+    except RpcError as exc:
+        return 502, {"error": f"The chain answered an error: {exc}"}
 
 
 class handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
-        self._serve("GET", b"")
-
-    def do_POST(self):  # noqa: N802
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
-        if length <= 0 or length > MAX_BODY:
-            return self._write(Response(400, {"error": "That is not a claim."}))
-        self._serve("POST", self.rfile.read(length))
-
-    def _serve(self, method: str, body: bytes):
-        try:
-            response = route(method, self.path, dict(self.headers.items()), body)
+            status, body = respond(parse_qs(urlparse(self.path).query))
         except Exception:  # pragma: no cover - the last line of defence
             traceback.print_exc()
-            response = Response(502, {"error": "Something went wrong. Nothing was queued."})
-        self._write(response)
-
-    def _write(self, response: Response):
-        payload = json.dumps(response.body).encode() if response.body is not None else b""
-        self.send_response(response.status)
-        if response.location:
-            self.send_header("Location", response.location)
-        for cookie in response.cookies:
-            self.send_header("Set-Cookie", cookie)
-        if response.body is not None:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            status, body = 502, {"error": "Could not read the chain just now. Nothing was built."}
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
