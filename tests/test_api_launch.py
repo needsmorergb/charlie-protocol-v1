@@ -225,6 +225,17 @@ class TestBuild(_Base):
         self.assertIn("too little SOL", body["error"])
         self.assertIn("logs", body["detail"])
 
+    def test_a_wallet_with_no_sol_gets_a_clear_message(self):
+        for err in ("AccountNotFound", "InsufficientFundsForFee",
+                    {"InsufficientFundsForRent": {"account_index": 0}}):
+            with self.subTest(err=err):
+                status, body = self._build(_Rpc(simulate_err=err))
+                self.assertEqual(status, 400)
+                self.assertNotIn("signable", body)
+                self.assertIn("does not hold enough SOL", body["error"])
+                self.assertIn("Nothing was sent", body["error"])
+                self.assertNotIn("refused", body["error"])
+
     def test_bad_metadata_is_refused_before_the_chain_is_read(self):
         rpc = _Rpc()
         status, body = self._build(rpc, query=f"authority={DEV}&name=&symbol=PROBE&uri={URI}&shares={DEFAULT_SHARES}")
@@ -300,10 +311,13 @@ class TestPage(unittest.TestCase):
         self.assertIn("await prepareSplit();", dropped, "the server simulates the split again before any new signature")
 
 
+SIG = encode(bytes(range(1, 65)))  # a well-formed 64-byte signature
+
+
 class TestStatus(_Base):
     def _status(self, rpc, mint=DEV):
         with mock.patch.object(api_launch, "RpcClient", return_value=rpc):
-            return self.server.get(f"/api/launch?status={'5' * 64}&mint={mint}")
+            return self.server.get(f"/api/launch?status={SIG}&mint={mint}")
 
     def test_ready_only_when_landed_and_the_curve_exists(self):
         status, body = self._status(_Rpc(status={"confirmationStatus": "confirmed", "err": None}, curve=True))
@@ -321,6 +335,15 @@ class TestStatus(_Base):
         _s, body = self._status(_Rpc(status={"confirmationStatus": "confirmed", "err": {"InstructionError": [0, "x"]}}, curve=False))
         self.assertTrue(body["failed"])
         self.assertFalse(body["ready"])
+
+    def test_a_malformed_signature_is_refused_without_asking_the_chain(self):
+        rpc = _Rpc(status=None)
+        for bad in ("abc", "5" * 63, "5" * 90, "0OIl" * 16):
+            with self.subTest(sig=bad), mock.patch.object(api_launch, "RpcClient", return_value=rpc):
+                status, body = self.server.get(f"/api/launch?status={bad}&mint={DEV}")
+                self.assertEqual(status, 400)
+                self.assertEqual(body, {"error": "That is not a transaction signature."})
+        self.assertEqual(rpc.calls, [])
 
     def test_unseen_is_neither(self):
         _s, body = self._status(_Rpc(status=None, curve=False))
