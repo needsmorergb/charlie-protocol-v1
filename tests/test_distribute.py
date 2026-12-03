@@ -9,6 +9,7 @@ silently moving an account or a shareholder.
 
 from __future__ import annotations
 
+import base64
 import sys
 import unittest
 from pathlib import Path
@@ -37,11 +38,23 @@ class _Rpc(FakeRpc):
 
     simulate_err = None
     simulate_logs = ()
+    # What a simulated get_minimum_distributable_fee answers: a return-data
+    # payload (bytes), "error" for a failed simulation, or None for no data.
+    minimum_return = None
 
     def call(self, method, params=None):
         if method == "getLatestBlockhash":
             return {"value": {"blockhash": BLOCKHASH}}
         if method == "simulateTransaction":
+            if base64.b64decode(params[0]).find(distribute.GET_MINIMUM_DISTRIBUTABLE_FEE) >= 0:
+                self.min_reads = getattr(self, "min_reads", 0) + 1
+                if self.minimum_return == "error":
+                    return {"value": {"err": "AccountNotFound", "logs": []}}
+                if self.minimum_return is None:
+                    return {"value": {"err": None, "logs": []}}
+                return {"value": {"err": None, "logs": [], "returnData": {
+                    "programId": distribute.PUMP_PROGRAM,
+                    "data": [base64.b64encode(self.minimum_return).decode(), "base64"]}}}
             self.simulated = params[0]
             return {"value": {"err": self.simulate_err, "logs": list(self.simulate_logs),
                               "unitsConsumed": 31_000}}
@@ -277,6 +290,68 @@ class TestTheRun(unittest.TestCase):
         rows = distribute.run(crank_rpc(), [CHARLIE], payer=PAYER)
         self.assertEqual(rows[0]["outcome"], "simulated")
         self.assertNotIn("pump_minimum", rows[0])
+
+    @staticmethod
+    def _minimum(minimum, fees=0):
+        return (minimum.to_bytes(8, "little") + fees.to_bytes(8, "little") + b"\x00")
+
+    def test_a_vault_below_pump_s_per_coin_minimum_waits_without_simulating(self):
+        rpc = crank_rpc(vault_lamports=50_000_000)    # clears the flat 5M floor
+        rpc.minimum_return = self._minimum(87_348_907)
+        sent = []
+        rows = distribute.run(rpc, [CHARLIE], payer=PAYER, keypair=object(),
+                              send=lambda *a: sent.append(a) or "sig")
+        self.assertEqual(rows[0]["outcome"], "skipped")
+        self.assertEqual(rows[0]["pump_minimum"], 87_348_907)
+        self.assertIn("waiting: vault holds 50000000 lamports", rows[0]["reason"])
+        self.assertIn("pump's minimum for this coin is 87348907", rows[0]["reason"])
+        self.assertFalse(hasattr(rpc, "simulated"), "the distribution must not be simulated")
+        self.assertEqual(sent, [])
+
+    def test_a_vault_above_pump_s_minimum_proceeds_to_the_distribution(self):
+        rpc = crank_rpc(vault_lamports=50_000_000)
+        rpc.minimum_return = self._minimum(3_540_196, fees=46_459_804)
+        rows = distribute.run(rpc, [CHARLIE], payer=PAYER)
+        self.assertEqual(rows[0]["outcome"], "simulated")
+        self.assertEqual(rows[0]["pump_minimum"], 3_540_196)
+        self.assertTrue(hasattr(rpc, "simulated"))
+
+    def test_a_failed_minimum_read_falls_back_to_the_old_behaviour(self):
+        for answer in ("error", None, b"\x01\x02"):
+            rpc = crank_rpc()
+            rpc.minimum_return = answer
+            rows = distribute.run(rpc, [CHARLIE], payer=PAYER)
+            self.assertEqual(rows[0]["outcome"], "simulated", answer)
+            self.assertEqual(rpc.min_reads, 1)
+            self.assertNotIn("pump_minimum", rows[0])
+
+    def test_a_raising_minimum_read_never_blocks_the_payout(self):
+        rpc = crank_rpc()
+        real = rpc.call
+
+        def call(method, params=None):
+            if method == "simulateTransaction" and base64.b64decode(params[0]).find(
+                    distribute.GET_MINIMUM_DISTRIBUTABLE_FEE) >= 0:
+                raise OSError("rpc down")
+            return real(method, params)
+        rpc.call = call
+        rows = distribute.run(rpc, [CHARLIE], payer=PAYER)
+        self.assertEqual(rows[0]["outcome"], "simulated")
+
+    def test_the_backstop_still_catches_a_decline_when_the_read_failed(self):
+        rpc = crank_rpc()
+        rpc.simulate_logs = ["Program log: Insufficient fees for distribution. "
+                             "Minimum vault balance needed: 87348907 lamports."]
+        rows = distribute.run(rpc, [CHARLIE], payer=PAYER)
+        self.assertEqual(rows[0]["pump_minimum"], 87_348_907)
+        self.assertIn("pump declined", rows[0]["reason"])
+
+    def test_the_minimum_instruction_is_pump_s_with_four_accounts_then_the_shareholders(self):
+        _program, accounts, data = distribute.minimum_instruction(CHARLIE, CHARLIE_CONFIG, CHARLIE_CONFIG,
+                                                                  ["A", "B"])
+        self.assertEqual(data.hex(), "75e17fca865f4423")
+        self.assertEqual(len(accounts), 6)
+        self.assertFalse(any(signer or writable for _a, signer, writable in accounts))
 
     def test_a_graduated_coin_s_amm_balance_counts_toward_the_floor(self):
         # 0 in the pump vault, 50M wSOL on the AMM side: the transaction can

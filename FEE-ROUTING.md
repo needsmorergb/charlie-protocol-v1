@@ -283,12 +283,15 @@ Simpler, not harder.
    their frozen split and their existing classification, and the protocol keeps
    two classes of coin permanently. Better to know that before onboarding
    anyone into the shape we intend to replace.
-4. ~~`get_minimum_distributable_fee`.~~ **Settled, and it is not a floor.** It
-   is a RETAINED RESERVE: `distributable = balance - minimum_required`, and
-   pump pays out everything above it. The value was 810624 on 2026-09-03 and
-   two other numbers earlier the same day, because it tracks the rent-exempt
-   minimum. Read it per coin, never hardcode it, and never gate on
-   `can_distribute`, which answered True beside `distributable_fees = 0`.
+4. `get_minimum_distributable_fee`. **Settled: the minimum is a per-coin
+   gate.** `distribute_creator_fees` declines (success, nothing moved) while
+   the vault holds less than `minimum_required`, and the number varies by coin:
+   3,540,196, 3,901,440 and 87,348,907 lamports measured on three enrolled
+   coins (810,624, 1,781,760 and 1,621,248 recorded earlier). No cause for the
+   variance is claimed here. Read it per coin, never hardcode it; the crank
+   reads it before simulating and waits below it. An earlier run saw
+   `can_distribute` True beside `distributable_fees = 0`, so gate on
+   `minimum_required`, not on `can_distribute` alone.
 5. ~~Does 6070 fire on the incinerator?~~ **Settled. It fires on nothing.**
    The one refusal pump has is `6052`, for an executable recipient. Section 6.
 6. ~~Can a dev escape the toll?~~ **Settled: no.** `reset_fee_sharing_config`
