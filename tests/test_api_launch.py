@@ -367,6 +367,59 @@ class TestMultipart(unittest.TestCase):
             api_launch.parse_multipart(b"x", "multipart/form-data")
 
 
+class TestPinata(unittest.TestCase):
+    """pump's endpoint answers 400 since 2026-12-02; with PINATA_JWT the door pins itself."""
+
+    class _Resp:
+        def __init__(self, body): self.body = body
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps(self.body).encode()
+
+    def _opener(self, cids):
+        seen = []
+        def open_(request, timeout=None):
+            seen.append(request)
+            return self._Resp({"IpfsHash": cids[len(seen) - 1]})
+        return open_, seen
+
+    def test_pins_image_then_metadata_in_pumps_shape(self):
+        open_, seen = self._opener(["QmImage1", "QmMeta22"])
+        fields = {"name": "Burn", "symbol": "BRN", "description": "d", "showName": "true", "twitter": "https://x.com/a"}
+        with mock.patch.dict(os.environ, {"PINATA_JWT": "jwt-x"}, clear=False):
+            os.environ.pop("PINATA_GATEWAY", None)
+            out = api_launch.pin_metadata(fields, ("a.png", "image/png", b"PNG"), opener=open_)
+        self.assertEqual(out["metadataUri"], "https://ipfs.io/ipfs/QmMeta22")
+        self.assertEqual(out["metadata"]["image"], "https://ipfs.io/ipfs/QmImage1")
+        self.assertIs(out["metadata"]["showName"], True)
+        self.assertEqual(out["metadata"]["twitter"], "https://x.com/a")
+        self.assertEqual([r.full_url for r in seen], [api_launch.PINATA_FILE, api_launch.PINATA_JSON])
+        self.assertTrue(all(r.get_header("Authorization") == "Bearer jwt-x" for r in seen))
+        self.assertEqual(json.loads(seen[1].data)["pinataContent"]["image"], "https://ipfs.io/ipfs/QmImage1")
+        launch.validate_metadata("Burn", "BRN", out["metadataUri"])
+
+    def test_dedicated_gateway(self):
+        open_, _ = self._opener(["QmA", "QmB"])
+        with mock.patch.dict(os.environ, {"PINATA_JWT": "j", "PINATA_GATEWAY": "https://x.mypinata.cloud/"}):
+            out = api_launch.pin_metadata({"name": "n", "symbol": "s"}, ("a.png", "image/png", b"x"), opener=open_)
+        self.assertEqual(out["metadataUri"], "https://x.mypinata.cloud/ipfs/QmB")
+
+    def test_answer_without_cid_is_refused(self):
+        def open_(request, timeout=None): return self._Resp({"error": "nope"})
+        with mock.patch.dict(os.environ, {"PINATA_JWT": "j"}):
+            with self.assertRaises(ValueError):
+                api_launch.pin_metadata({"name": "n", "symbol": "s"}, ("a.png", "image/png", b"x"), opener=open_)
+
+    def test_without_key_it_still_asks_pump(self):
+        seen = []
+        def open_(request, timeout=None):
+            seen.append(request.full_url); return self._Resp({"metadataUri": "https://ipfs.io/ipfs/QmP"})
+        env = {k: v for k, v in os.environ.items() if k != "PINATA_JWT"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            api_launch.pin_metadata({"name": "n", "symbol": "s"}, ("a.png", "image/png", b"x"), opener=open_)
+        self.assertEqual(seen, [api_launch.PUMP_IPFS])
+
+
 class TestPin(_Base):
     def _post(self, fields, image, pinned=None, error=None):
         body, ctype = api_launch.build_multipart(fields, {"file": image} if image else {})
