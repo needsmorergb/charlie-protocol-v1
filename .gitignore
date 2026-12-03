@@ -89,3 +89,7 @@ HANDOFF-*.md
 *keypair*.json
 keeper.json
 id.json
+
+# Remotion project
+video/node_modules/
+video/out/
