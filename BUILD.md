@@ -68,16 +68,22 @@ pays accrued fees to the **outgoing** split first: the old shareholder received
 matrix; a second reproduced every refusal it reached before an RPC 429 ended
 the run.
 
-### The floor is a reserve, not a gate
+### The minimum is a per-coin gate
 
-`distributable_fees = balance − minimum_required`, and pump distributes
-everything above it. `minimum_required` was **810,624** on 2026-09-03; earlier
-runs saw 1,781,760 and 1,621,248. It tracks the rent-exempt minimum and it has
-moved three times in one day.
+`distribute_creator_fees` declines (logs `Insufficient fees for distribution.
+Minimum vault balance needed: N` and returns success, moving nothing) when the
+creator vault holds less than `minimum_required` for that coin. The number is
+per coin and varies: measured 3,540,196, 3,901,440 and
+87,348,907 lamports on three enrolled coins. Earlier runs recorded
+810,624, 1,781,760 and 1,621,248. This doc does not claim why it varies.
 
-**Read it per coin with `get_minimum_distributable_fee`. Never hardcode it, and
-never gate on `can_distribute`** — that returned `True` next to
-`distributable_fees = 0`. Only `distributable_fees` is load-bearing. The AMM
+**Read it per coin with `get_minimum_distributable_fee`** (simulated; return
+data `minimum_required`, `distributable_fees`, `can_distribute`). Never hardcode
+it. The crank (`indexer/distribute.py`) reads it before simulating the
+distribution and waits while the vault is below it; if the read fails it falls
+back to simulating the distribution and parsing pump's decline. An earlier
+run saw `can_distribute = True` next to `distributable_fees = 0`, so treat
+`minimum_required` as the gate and do not lean on `can_distribute` alone. The AMM
 side retains its own reserve, 1,855,569 lamports in the vault ATA.
 
 ---
