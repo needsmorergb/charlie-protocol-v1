@@ -60,6 +60,12 @@ SYSTEM_PROGRAM = "11111111111111111111111111111111"
 # sha256("global:distribute_creator_fees")[:8], from pump's on-chain IDL
 # (6EF8rrec...). The instruction takes no arguments.
 DISTRIBUTE_CREATOR_FEES = bytes.fromhex("a572670079cef751")
+# sha256("global:get_minimum_distributable_fee")[:8], from the same IDL. Four
+# accounts (mint, bonding curve, sharing config, creator vault) plus the
+# shareholders as remaining accounts; it returns, as return data,
+# MinimumDistributableFeeEvent { minimum_required: u64, distributable_fees:
+# u64, can_distribute: bool }.
+GET_MINIMUM_DISTRIBUTABLE_FEE = bytes([117, 225, 127, 202, 134, 95, 68, 35])
 # sha256("global:transfer_creator_fees_to_pump")[:8], from the AMM's on-chain
 # IDL (pAMMBay6...). No arguments, no signer: it unwraps the wSOL in the
 # coin creator's AMM vault into pump's creator-vault for the same creator,
@@ -228,6 +234,37 @@ def _amm_side(rpc, mint: str, config_address: str) -> tuple[str, str, int]:
     return pool_address, vault_address, amm_lamports
 
 
+def minimum_instruction(mint: str, creator: str, config_address: str, shareholders):
+    """`get_minimum_distributable_fee`: the first four accounts of
+    `distribute_creator_fees` (read-only), then the shareholders. No signer."""
+    accounts = [(address, False, False)
+                for address, _s, _w in accounts_for(mint, creator, config_address, shareholders)[:4]]
+    accounts += [(address, False, False) for address in shareholders]
+    return (PUMP_PROGRAM, accounts, GET_MINIMUM_DISTRIBUTABLE_FEE)
+
+
+def read_minimum(rpc, built, payer: str) -> int | None:
+    """pump's per-coin minimum vault balance, in lamports, read by simulating
+    `get_minimum_distributable_fee` -- `None` when it cannot be read, for any
+    reason. A failed read must never block a payout: the caller falls back to
+    simulating the distribution itself, as before."""
+    try:
+        message = compile_legacy(payer, [minimum_instruction(
+            built.mint, built.creator, built.config, built.shareholders)], SYSTEM_PROGRAM)
+        value = simulate(rpc, message)
+        if value.get("err") is not None:
+            return None
+        data = (value.get("returnData") or {}).get("data")
+        raw = base64.b64decode(data[0]) if data else b""
+        if len(raw) < 17:
+            return None
+        # u64 minimum_required, u64 distributable_fees, bool can_distribute;
+        # tolerate a leading 8-byte discriminator by reading from the tail.
+        return int.from_bytes(raw[-17:-9], "little")
+    except Exception:   # noqa: BLE001 -- any failure means "unknown", never "block"
+        return None
+
+
 def simulate(rpc, message: bytes) -> dict:
     result = rpc.call("simulateTransaction", [
         base64.b64encode(unsigned_transaction(message)).decode(),
@@ -312,6 +349,18 @@ def run(rpc, mints, *, payer: str, keypair=None, min_lamports: int = DEFAULT_MIN
             row.update(outcome="skipped", reason=where)
             rows.append(row)
             continue
+        # pump's minimum is per coin (it varies with the split), so the flat
+        # floor above is only a cheap pre-filter. Ask pump before simulating
+        # the distribution; if the read fails, carry on exactly as before.
+        required_by_pump = read_minimum(rpc, built, payer)
+        if required_by_pump is not None:
+            row["pump_minimum"] = required_by_pump
+            if built.payable_lamports < required_by_pump:
+                row.update(outcome="skipped",
+                           reason=(f"waiting: vault holds {built.payable_lamports} lamports, "
+                                   f"pump's minimum for this coin is {required_by_pump}"))
+                rows.append(row)
+                continue
         value = simulate(rpc, built.message)
         if value.get("err") is not None:
             row.update(outcome="refused", reason=explain(value))
