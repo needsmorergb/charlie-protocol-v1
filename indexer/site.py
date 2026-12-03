@@ -1141,7 +1141,7 @@ def _quiet(observation) -> str:
     claims that are actually true of every coin today are checkable in the
     code, not in any one coin's bps: `legs.PROGRAM_ID` is `None`, so no
     address can be derived as a burn pool, so no coin has a recognised BURN
-    destination; and the payout crank runs hourly for every coin whose split
+    destination; and the payout crank runs a few times a day for every coin whose split
     pays the protocol wallet, which the checks above decide per coin. The
     split itself is already rendered, with its own backing check, in the
     figures block above -- saying it again here in prose would be a second
@@ -1165,9 +1165,10 @@ def _quiet(observation) -> str:
         "<h2>Quiet</h2>"
         "<p>No protocol program is deployed, so no address can be derived as a burn "
         "pool: no coin has a recognised BURN destination today. What does run is the "
-        "payout crank. Every hour it finds every coin whose split pays the protocol "
-        "wallet and asks pump to distribute that coin's creator vault, and pump pays "
-        "each row of the split; below pump's minimum it waits for the next hour. "
+        "payout crank. A keeper requests payouts a few times a day, roughly every 5-6 "
+        "hours: it finds every coin whose split pays the protocol wallet and asks "
+        "pump to distribute that coin's creator vault, and pump pays each row of the "
+        "split once pump's minimum for the coin is met. "
         "Those payouts are pump's own transactions, and this page does not record "
         f"them yet. {boost_note}</p>"
         "</section>"
@@ -1175,7 +1176,7 @@ def _quiet(observation) -> str:
 
 
 def _log(observation) -> str:
-    """No payout is logged here yet: the crank runs, hourly, for every
+    """No payout is logged here yet: the crank runs, a few times a day, for every
     enrolled coin, but the page does not read pump's distribute transactions
     back. That is said per coin -- enrolled or not, from the coin's own
     PROTOCOL_SHARE check -- with the sharing config linked, because every
@@ -1201,9 +1202,10 @@ def _log(observation) -> str:
     config_address = getattr(observation.config, "address", None)
     if _enrolled(observation):
         crank_note = (
-            "The protocol's crank runs every hour for every enrolled coin, this one "
-            "included: it asks pump to distribute the creator vault, and pump pays the "
-            "split above. This page does not record those payouts yet."
+            "A keeper requests payouts a few times a day, roughly every 5-6 hours, for "
+            "every enrolled coin, this one included: it asks pump to distribute the "
+            "creator vault, and pump pays the split above once pump's minimum for the "
+            "coin is met. This page does not record those payouts yet."
         )
         if config_address:
             crank_note += (
@@ -1212,8 +1214,8 @@ def _log(observation) -> str:
             )
     else:
         crank_note = (
-            "The protocol's crank runs every hour for enrolled coins and not for "
-            "this one: its split does not pay the protocol wallet, so there is nothing "
+            "The protocol's keeper requests payouts a few times a day, roughly every 5-6 "
+            "hours, for enrolled coins and not for this one: its split does not pay the protocol wallet, so there is nothing "
             "of ours to pay out."
         )
     return (
