@@ -16,6 +16,22 @@ Spec and implementation are in one repository on purpose. Every check in
 found, so a claim in `PROTOCOL.md` and the code that tests it can be read side
 by side.
 
+## How a coin joins
+
+A pump.fun coin joins by spending its one fee-split change. A split set on
+the site carries three fixed rows (PROTOCOL.md sec.6): the protocol row, 0.25%
+of each transaction; Solana's incinerator; and the shared buyback treasury.
+The rest of the split is the dev's. There are three ways in:
+
+- **`/launch`** creates a new coin and then sets its split. It takes two
+  transactions and two wallet approvals, and can include a dev buy.
+- **`/enroll`** sets the split on a coin that already exists.
+- **A tag on X**: a post that tags [@CharlieSlugSOL](https://x.com/CharlieSlugSOL)
+  can launch a coin; its requester signs in at `/claim` to collect its fees.
+
+A permissionless crank (`python -m indexer distribute`) pays each enrolled
+coin's fees out to its rows, and the protocol's share buys and burns $CHARLIE.
+
 ## Status
 
 Stated plainly, because a project whose product is "every number ships with a
@@ -23,9 +39,10 @@ check that can fail" cannot open by overstating itself.
 
 | | State |
 |---|---|
-| `indexer/` — reads sharing configs, runs the checks | **built** · 893 offline tests |
+| `indexer/` — reads sharing configs, runs the checks, builds the doors' transactions, cranks payouts and buy-and-burns | **built** · 1,449 offline tests (2026-12-02) |
 | `program/` — `init_charlie_pool`, `init_route`, `set_route`, `distribute` | **written and deployed to devnet** at `GFA3nG9geMhpPXaExVLGYBtj6aJX7S125dLzv4EcXGiG` · 13 tests · **not deployed to mainnet**, which is the one-way door, held rather than blocked: its cost is measured in `BUILDLOG.md` |
-| `web/` — `/`, `/coin/<mint>`, `/coins` (the index), `/verify/<mint>`, `/enroll`, `/dilution`, `/buildlog`, `/phases`, `/flywheel` | **built and deployed** |
+| `web/` — `/`, `/launch`, `/enroll`, `/coins` (the directory), `/coin/<mint>` (also `/verify/<mint>`), `/claim`, `/dilution`, `/buildlog`, `/phases`, `/flywheel` | **built and deployed** |
+| `api/` — `launch`, `enroll` and `buy` build unsigned transactions for the user's wallet; `verify` and `coins` serve live reads; `claim` signs a tag requester in with X. None of them signs a transaction | **built and deployed** |
 
 Deployed at [charlieprotocol.fun](https://charlieprotocol.fun). Intake is
 **submission-driven** (D-33/D-34): there is no cadence over enumerated
@@ -35,9 +52,12 @@ because someone opened an issue asking for it, on the public queue at
 `indexer/coverage.py`'s `sweep()` and the `enumerate` subcommand remain as a
 working, tested, deliberately dormant offline research tool (D-36) — the
 only way to answer "how many coins have a config at all" if that is ever
-asked again, wired into nothing.
+asked again, wired into nothing. Enrolled coins are the one exception to
+submission: a coin is enrolled because its split pays the protocol row, so
+`indexer/enrolled.py` finds those configs on chain by that row, and the
+directory and the crank see a new coin without anyone filing an issue.
 
-Of the nine checks the indexer knows about, `CONFIG_MINT`, `SPLIT_SUM`,
+Of the indexer's checks, `CONFIG_MINT`, `SPLIT_SUM`,
 `SOL_BURN_UNSPENDABLE`, `SOL_BURN_BALANCE`, `BURN_SUPPLY`, `BURN_IRREVERSIBLE` and
 `OPS_ROUTED` compute real `PASS`/`FAIL` against stored evidence, not a
 placeholder. `BURN_SPEND` stays `UNCHECKED` — by construction, not by
