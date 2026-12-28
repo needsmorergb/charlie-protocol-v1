@@ -181,3 +181,58 @@ The distinction is the whole point of this repository.
 **What this does not say.** Nothing here says the gate is open, or names a date
 for it. `/phases` reads phase 5 as GATED and continues to, because being able
 to state a price is not the same as having paid it.
+
+---
+
+## 2026-12-02 — the log catches up
+
+The entry above is the last one this file got, and a lot shipped after it.
+This entry fills the gap. Every date in it comes from the repository's own
+history, and the numbers in brackets are the pull requests.
+
+**A correction first.** The 2026-09-13 entry says phase 5 is
+"funding-gated" and that `/phases` reads it as GATED. Both stopped being true
+on 2026-09-17 (#22): phase 5 is *held, not blocked*, and `/phases` says so.
+The program is still not deployed to mainnet, and the price above has not
+been re-measured since. The same change stopped grading coins against a
+protocol they never joined: a coin that never enrolled reads not-applicable,
+not FAIL.
+
+**The fee, in one wording.** On 2026-09-14 the protocol's fee was fixed in
+the copy as 0.25% of each transaction, on every surface.
+
+**Two doors, 2026-09-17.** `/launch` (#21) creates a pump coin and sets its
+split; `/enroll` (#20) sets the split on a coin that already exists. A launch
+is two transactions and two wallet approvals, because create, split and dev
+buy together measured 1,260 bytes against Solana's 1,232-byte limit. Launched
+coins get a mint address ending in `1nc1n`, ground on a GPU in advance. A
+rehearsal launch the same day found the scheduled payout crank, set to run
+every hour, really runs every five to six hours on GitHub's scheduler, so a
+new coin's first payout is run by hand.
+
+**Both doors, the same legs, 2026-09-21** (#40, #41). A split set on
+`/enroll` must carry the same rows as one set on `/launch`: the protocol row,
+the incinerator, and the shared buyback treasury. A coin missing one is not
+enrolled, and reads that way rather than FAIL.
+
+**LaunchLab, 2026-09-20 to 09-21** (#33 to #39). The Raydium LaunchLab rail
+ships as a platform configuration with no program of ours; the dedicated
+program was dropped and kept as a costed design. A setup tool, a platform-fee
+claim and a scheduled keeper are built and simulated. None of it is switched
+on.
+
+**USDC pairs, parked, 2026-09-21** (#37). Adoption measured close to zero, so
+enrollment stays SOL-paired.
+
+**Tags on X, 2026-09-22 to 09-25** (#43 to #61). A post that tags
+[@CharlieSlugSOL](https://x.com/CharlieSlugSOL) can launch a coin. The first
+one, $SLIME, launched on 2026-09-23. The reply links the coin's page rather
+than its address, and the requester signs in with X at `/claim` to collect
+the coin's fees.
+
+**Coin pages, 2026-09-23 to 09-24** (#50 to #52, #59). Every coin has one
+page at `/coin/<mint>`. `/coins` lists enrolled coins live, read off the
+chain rather than from a fixed list, and any holder can build a buy from a
+coin's page and sign it in their own wallet.
+
+**Open.** Phase 5 is still held. The LaunchLab rail is still off.
